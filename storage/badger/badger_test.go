@@ -368,3 +368,52 @@ func BenchmarkVersionedRangeOptimized(b *testing.B) {
 func BenchmarkVersionedRangePipelined(b *testing.B) {
 	benchmarkVersionedRange(b, badgerstore.VersionedReadPipelined)
 }
+
+// Every kind of Badger write must be recorded in storage.WriteOps.  The
+// freeze-mutations command relies on that count to show that nothing wrote
+// to the stores during a copy.  A write batch is recorded at each put and
+// delete, before its commit, because Badger can commit part of a large batch
+// inside those calls.
+func TestWritesAreRecorded(t *testing.T) {
+	db := openTempBadgerDB(t)
+	_, ctx, _ := makeVersionedCtx(t, db)
+
+	finished := func() uint64 {
+		_, n, _ := storage.WriteOps()
+		return n
+	}
+	step := func(name string, write func() error) {
+		t.Helper()
+		before := finished()
+		if err := write(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if after := finished(); after <= before {
+			t.Errorf("%s was not recorded as a store write (count stayed at %d)", name, before)
+		}
+	}
+
+	tk := makeBenchTKey(1)
+	value := []byte("value")
+	step("Put", func() error { return db.Put(ctx, tk, value) })
+	step("Delete", func() error { return db.Delete(ctx, tk) })
+	rawKey := ctx.ConstructKey(makeBenchTKey(2))
+	step("RawPut", func() error { return db.RawPut(rawKey, value) })
+	step("RawDelete", func() error { return db.RawDelete(rawKey) })
+	step("PutBlob", func() error { _, err := db.PutBlob(value); return err })
+
+	batch := db.NewBatch(ctx)
+	step("a batch put, before its commit", func() error { batch.Put(makeBenchTKey(3), value); return nil })
+	step("a batch delete, before its commit", func() error { batch.Delete(makeBenchTKey(4)); return nil })
+	step("a batch commit", batch.Commit)
+
+	step("PutRange", func() error {
+		return db.PutRange(ctx, []storage.TKeyValue{{K: makeBenchTKey(5), V: value}})
+	})
+	step("DeleteRange", func() error { return db.DeleteRange(ctx, makeBenchTKey(5), makeBenchTKey(6)) })
+	step("DeleteAll", func() error { return db.DeleteAll(ctx) })
+
+	if inFlight, _, _ := storage.WriteOps(); inFlight != 0 {
+		t.Errorf("%d store writes still count as in flight after every write returned", inFlight)
+	}
+}

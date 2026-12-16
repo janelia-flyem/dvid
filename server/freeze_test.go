@@ -70,17 +70,38 @@ func TestFreezeStatusDrained(t *testing.T) {
 		t.Errorf("after the mutation ended: unexpected status %+v", s)
 	}
 
-	// A store write, from any goroutine, ends the drained state until the
-	// stores have been quiet again.
-	before, _ := storage.WriteOps()
+	// A store write that has begun and not returned, from any goroutine,
+	// keeps the server from draining, however long the write takes.  The
+	// count of finished writes does not move until it returns.
+	_, before, _ := storage.WriteOps()
+	storage.BeginWrite()
+	time.Sleep(2 * FreezeQuietPeriod)
+	if s := GetFreezeStatus(); s.Drained || s.WritesInFlight != 1 || s.WriteOps != before {
+		t.Errorf("with a store write in flight past the quiet period: unexpected status %+v (writes before: %d)", s, before)
+	}
+	if !strings.Contains(GetFreezeStatus().String(), "drained: no") {
+		t.Errorf("status text says drained with a store write in flight: %s", GetFreezeStatus().String())
+	}
+
+	// When the write returns, the count rises and the quiet period starts again.
+	storage.EndWrite()
+	if s := GetFreezeStatus(); s.Drained || s.WritesInFlight != 0 || s.WriteOps != before+1 {
+		t.Errorf("just after a store write returned: unexpected status %+v (writes before: %d)", s, before)
+	}
+	time.Sleep(2 * FreezeQuietPeriod)
+	if s := GetFreezeStatus(); !s.Drained || s.WriteOps != before+1 {
+		t.Errorf("after a quiet period: unexpected status %+v", s)
+	}
+
+	// A write that returns at once, like a put into a write batch, also ends
+	// the drained state and changes the count.
 	storage.NoteWrite()
-	s := GetFreezeStatus()
-	if s.Drained || s.WriteOps != before+1 {
-		t.Errorf("after a store write: unexpected status %+v (writes before: %d)", s, before)
+	if s := GetFreezeStatus(); s.Drained || s.WriteOps != before+2 {
+		t.Errorf("after a batch write: unexpected status %+v (writes before: %d)", s, before)
 	}
 	time.Sleep(2 * FreezeQuietPeriod)
 	if s := GetFreezeStatus(); !s.Drained {
-		t.Errorf("after a quiet period: unexpected status %+v", s)
+		t.Errorf("after a second quiet period: unexpected status %+v", s)
 	}
 	if !strings.Contains(GetFreezeStatus().String(), "drained: yes") {
 		t.Errorf("status text lacks the drained line: %s", GetFreezeStatus().String())

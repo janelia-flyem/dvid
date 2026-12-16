@@ -83,7 +83,7 @@ dvid is a command-line interface to a distributed, versioned image-oriented data
 
 Usage: dvid [options] <command>
 
-      -readonly   (flag)    HTTP API ignores anything but GET and HEAD requests.
+      -readonly   (flag)    HTTP API refuses requests that mutate data, unless they have admin privileges.
       -rpc        =string   Address for RPC communication.
       -cpuprofile =string   Write CPU profile to this file.
       -memprofile =string   Write memory profile to this file on ctrl-C.

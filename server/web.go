@@ -1229,14 +1229,6 @@ func repoRawSelector(c *web.C, h http.Handler) http.Handler {
 		var err error
 		var uuid dvid.UUID
 		if uuid, c.Env["versionID"], err = datastore.MatchingUUID(c.URLParams["uuid"]); err != nil {
-			if !isReadMethod(r.Method) && (mutationsFrozen.Load() || (readonly && !adminPriv)) {
-				// Keep the refusal that a mutation gets in these modes, whatever the UUID.
-				if release, ok := admitMutation(w, r, adminPriv); ok {
-					release()
-					BadRequest(w, r, err)
-				}
-				return
-			}
 			BadRequest(w, r, err)
 			return
 		}

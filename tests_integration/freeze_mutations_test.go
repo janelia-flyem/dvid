@@ -76,7 +76,7 @@ func TestFreezeMutationsRefusesWritesAndServesReads(t *testing.T) {
 	defer server.FreezeMutations(false)
 
 	before := server.CaptureTestState(t, f.uuid)
-	writesBefore, _ := storage.WriteOps()
+	_, writesBefore, _ := storage.WriteOps()
 
 	admin := "?admintoken=freeze-admin"
 	for _, write := range []struct{ method, url, body string }{
@@ -99,7 +99,7 @@ func TestFreezeMutationsRefusesWritesAndServesReads(t *testing.T) {
 	if diff := before.Diff(server.CaptureTestState(t, f.uuid)); diff != "" {
 		t.Errorf("frozen: stored state changed: %s", diff)
 	}
-	if writesAfter, _ := storage.WriteOps(); writesAfter != writesBefore {
+	if _, writesAfter, _ := storage.WriteOps(); writesAfter != writesBefore {
 		t.Errorf("frozen: the store write count went from %d to %d", writesBefore, writesAfter)
 	}
 	if s := server.GetFreezeStatus(); !s.Frozen || s.ActiveMutations != 0 {
@@ -111,7 +111,7 @@ func TestFreezeMutationsRefusesWritesAndServesReads(t *testing.T) {
 	if got := string(server.TestHTTP(t, "GET", f.url("kv/key/a"), nil)); got != "two" {
 		t.Errorf("after the freeze: GET returned %q, expected \"two\"", got)
 	}
-	if writesAfter, _ := storage.WriteOps(); writesAfter <= writesBefore {
+	if _, writesAfter, _ := storage.WriteOps(); writesAfter <= writesBefore {
 		t.Errorf("after the freeze: a POST did not raise the store write count (%d)", writesAfter)
 	}
 }

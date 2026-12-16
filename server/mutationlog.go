@@ -96,12 +96,14 @@ func LogJSONMutation(versionID, dataID dvid.UUID, jsondata []byte) error {
 		dvid.Errorf("Cannot write JSON mutation log with non-existent Jsonstore config: %s\n", string(jsondata))
 		return nil
 	}
+	// Recorded from before getJSONLogFile, which can create the log file.
+	storage.BeginWrite()
+	defer storage.EndWrite()
 	lf, err := getJSONLogFile(versionID, dataID, true)
 	if err != nil {
 		return err
 	}
 	lf.Lock()
-	storage.NoteWrite()
 	w := protolog.NewTypedWriter(jsonMsgTypeID, lf.f)
 	_, err = w.Write(jsondata)
 	if err != nil {

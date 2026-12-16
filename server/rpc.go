@@ -34,12 +34,14 @@ Commands executed on the server (rpc address = %s):
 		roi /ptquery.
 
 		"on" and "off" return at once and print the status.  "status" prints
-		the mode, the number of mutating requests in flight, the count of
-		store writes since the server started, and the time of the latest
-		one.  A frozen server is "drained" when no mutating request is in
-		flight and no store write has happened for 30 seconds.  Note the
-		count of store writes at that point: if it is the same after the
-		copy, nothing wrote during the copy.
+		the mode, the number of mutating requests in flight, the number of
+		store writes in flight, the count of store writes finished since
+		the server started, and the time at which the latest one finished.
+		A frozen server is "drained" when no mutating request and no store
+		write is in flight, and no store write has finished for 30 seconds.
+		Note the count of finished store writes at that point.  If the
+		status after the copy shows the same count and is still "drained",
+		nothing wrote during the copy.
 
 		"off" changes nothing else: read-only and full-write modes stay as
 		they were.  Badger can still compact its files after DVID has

@@ -51,10 +51,11 @@ func MutationsFrozen() bool {
 type FreezeStatus struct {
 	Frozen          bool
 	ActiveMutations int64         // requests in flight that can mutate
-	WriteOps        uint64        // store and log writes since the server started
-	LastWrite       time.Time     // zero if there has been no write
-	Quiet           time.Duration // time since the latest write, or since the freeze if that is later
-	Drained         bool          // frozen, no mutating request in flight, and quiet for FreezeQuietPeriod
+	WritesInFlight  int64         // store and log writes that have begun and not returned
+	WriteOps        uint64        // store and log writes finished since the server started
+	LastWrite       time.Time     // when the latest write finished; zero if there has been none
+	Quiet           time.Duration // time since the latest write finished, or since the freeze if that is later
+	Drained         bool          // frozen, nothing in flight, and quiet for FreezeQuietPeriod
 }
 
 // GetFreezeStatus returns the current FreezeStatus.
@@ -62,7 +63,7 @@ func GetFreezeStatus() FreezeStatus {
 	var s FreezeStatus
 	s.Frozen = mutationsFrozen.Load()
 	s.ActiveMutations = activeMutations.Load()
-	s.WriteOps, s.LastWrite = storage.WriteOps()
+	s.WritesInFlight, s.WriteOps, s.LastWrite = storage.WriteOps()
 	if !s.Frozen {
 		return s
 	}
@@ -71,7 +72,7 @@ func GetFreezeStatus() FreezeStatus {
 		since = s.LastWrite
 	}
 	s.Quiet = time.Since(since)
-	s.Drained = s.ActiveMutations == 0 && s.Quiet >= FreezeQuietPeriod
+	s.Drained = s.ActiveMutations == 0 && s.WritesInFlight == 0 && s.Quiet >= FreezeQuietPeriod
 	return s
 }
 
@@ -81,16 +82,16 @@ func (s FreezeStatus) String() string {
 	if !s.LastWrite.IsZero() {
 		last = s.LastWrite.Format(time.RFC3339)
 	}
-	text := fmt.Sprintf("mutations frozen: %t\nmutating requests in flight: %d\nstore writes: %d\nlast store write: %s\n",
-		s.Frozen, s.ActiveMutations, s.WriteOps, last)
+	text := fmt.Sprintf("mutations frozen: %t\nmutating requests in flight: %d\nstore writes in flight: %d\nstore writes finished: %d\nlast store write: %s\n",
+		s.Frozen, s.ActiveMutations, s.WritesInFlight, s.WriteOps, last)
 	if !s.Frozen {
 		return text
 	}
 	text += fmt.Sprintf("quiet for: %s\n", s.Quiet.Round(time.Second))
 	if s.Drained {
-		text += fmt.Sprintf("drained: yes (note the store writes count, %d; it must be the same after the copy)\n", s.WriteOps)
+		text += fmt.Sprintf("drained: yes (note the store writes finished, %d; after the copy this status must show the same number and \"drained: yes\")\n", s.WriteOps)
 	} else {
-		text += fmt.Sprintf("drained: no (needs no mutating request in flight and %s without a store write)\n", FreezeQuietPeriod)
+		text += fmt.Sprintf("drained: no (needs no mutating request and no store write in flight, and %s without a store write)\n", FreezeQuietPeriod)
 	}
 	return text
 }
