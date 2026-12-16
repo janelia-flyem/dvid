@@ -24,6 +24,27 @@ Commands executed on the server (rpc address = %s):
 	help
 	shutdown
 
+	server freeze-mutations on|off|status
+
+		Freezes mutations while the server keeps running, for a copy of its
+		stores.  While frozen, the server refuses every request that mutates,
+		with status 503, whoever sends it: an admintoken or a DSG admin gets
+		no exception.  It serves every request that only reads, including a
+		POST that a datatype marks as a read, like neuronjson /query and
+		roi /ptquery.
+
+		"on" and "off" return at once and print the status.  "status" prints
+		the mode, the number of mutating requests in flight, the count of
+		store writes since the server started, and the time of the latest
+		one.  A frozen server is "drained" when no mutating request is in
+		flight and no store write has happened for 30 seconds.  Note the
+		count of store writes at that point: if it is the same after the
+		copy, nothing wrote during the copy.
+
+		"off" changes nothing else: read-only and full-write modes stay as
+		they were.  Badger can still compact its files after DVID has
+		drained, so repeat the copy until a pass copies nothing.
+
 	repos new  <alias> <description> <settings...>
 		where <settings> are optional "key=value" strings:
 		
@@ -341,6 +362,28 @@ func handleCommand(cmd *datastore.Request) (reply *datastore.Response, err error
 		reply.Text = fmt.Sprintf("DVID server at %s is being shutdown...\n", RPCAddress())
 		// launch goroutine shutdown so we can concurrently return shutdown message to client.
 		go Shutdown()
+
+	case "server":
+		var subcommand, arg string
+		cmd.CommandArgs(1, &subcommand, &arg)
+		switch subcommand {
+		case "freeze-mutations":
+			switch arg {
+			case "on":
+				FreezeMutations(true)
+				dvid.Infof("Mutations frozen by 'server freeze-mutations on' command.\n")
+			case "off":
+				FreezeMutations(false)
+				dvid.Infof("Mutations allowed again by 'server freeze-mutations off' command.\n")
+			case "status":
+			default:
+				err = fmt.Errorf("server freeze-mutations takes on, off or status, not %q", arg)
+				return
+			}
+			reply.Text = GetFreezeStatus().String()
+		default:
+			err = fmt.Errorf("unknown server command %q", subcommand)
+		}
 
 	case "types":
 		if len(cmd.Command) == 1 {

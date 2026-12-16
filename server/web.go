@@ -1026,7 +1026,7 @@ func wildcardAccessHandler(c *web.C, h http.Handler) http.Handler {
 func mutationsHandler(c *web.C, h http.Handler) http.Handler {
 	mutConfig := MutationLogSpec()
 	fn := func(w http.ResponseWriter, r *http.Request) {
-		if mutConfig.Httpstore != "" && !isReadMethod(r.Method) {
+		if mutConfig.Httpstore != "" && !isReadMethod(r.Method) && !skipMutationLog(c) {
 			buf, err := io.ReadAll(r.Body)
 			if err != nil {
 				BadRequest(w, r, "unable to read POST for mirroring: %v", err)
@@ -1224,21 +1224,36 @@ func adminPrivHandler(c *web.C, h http.Handler) http.Handler {
 // identifies the repo without any access restrictions.
 func repoRawSelector(c *web.C, h http.Handler) http.Handler {
 	fn := func(w http.ResponseWriter, r *http.Request) {
-		method := strings.ToLower(r.Method)
 		adminPriv := c.Env["adminPriv"].(bool)
-		if !adminPriv && readonly && method != "get" && method != "head" {
-			BadRequest(w, r, "Server in read-only mode and will only accept GET and HEAD requestcs")
-			return
-		}
 
 		var err error
 		var uuid dvid.UUID
 		if uuid, c.Env["versionID"], err = datastore.MatchingUUID(c.URLParams["uuid"]); err != nil {
+			if !isReadMethod(r.Method) && (mutationsFrozen.Load() || (readonly && !adminPriv)) {
+				// Keep the refusal that a mutation gets in these modes, whatever the UUID.
+				if release, ok := admitMutation(w, r, adminPriv); ok {
+					release()
+					BadRequest(w, r, err)
+				}
+				return
+			}
 			BadRequest(w, r, err)
 			return
 		}
 		c.Env["uuid"] = uuid
 		c.Env["name"] = c.URLParams["name"]
+
+		// Read-only mode and frozen mutations refuse only what mutates.  The
+		// datatype decides that for a request to a data instance.
+		mutates := requestMutates(c, r, uuid)
+		c.Env["mutates"] = mutates
+		if mutates {
+			release, ok := admitMutation(w, r, adminPriv)
+			if !ok {
+				return
+			}
+			defer release()
+		}
 
 		h.ServeHTTP(w, r)
 	}
@@ -1836,6 +1851,11 @@ func reposInfoHandler(c web.C, w http.ResponseWriter, r *http.Request) {
 // allow this potentially dangerous function via command-line.
 func reposPostHandler(c web.C, w http.ResponseWriter, r *http.Request) {
 	adminPriv := c.Env["adminPriv"].(bool)
+	release, ok := admitMutation(w, r, adminPriv)
+	if !ok {
+		return
+	}
+	defer release()
 	if !adminPriv || readonly {
 		BadRequest(w, r, "Creating a repo requires admin privileges (admintoken or DSG admin) on a server that is not read-only")
 		return

@@ -304,6 +304,9 @@ func AboutJSON() (jsonStr string, err error) {
 	if fullwrite {
 		data["Mode"] = "allow writes on committed nodes"
 	}
+	if mutationsFrozen.Load() {
+		data["Mode"] = "mutations frozen"
+	}
 	kservers := KafkaServers()
 	if len(kservers) > 0 {
 		data["Kafka Servers"] = strings.Join(kservers, ",")

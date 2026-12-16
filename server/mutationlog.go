@@ -101,6 +101,7 @@ func LogJSONMutation(versionID, dataID dvid.UUID, jsondata []byte) error {
 		return err
 	}
 	lf.Lock()
+	storage.NoteWrite()
 	w := protolog.NewTypedWriter(jsonMsgTypeID, lf.f)
 	_, err = w.Write(jsondata)
 	if err != nil {

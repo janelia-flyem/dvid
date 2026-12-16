@@ -271,6 +271,7 @@ func (fs *fileStore) GetWithTimestamp(ctx storage.Context, tk storage.TKey) (dat
 
 // Put writes a value with given key.
 func (fs *fileStore) Put(ctx storage.Context, tk storage.TKey, v []byte) error {
+	storage.NoteWrite()
 	if fs == nil {
 		return fmt.Errorf("bad fileStore specified for Put on %s", ctx)
 	}
@@ -317,6 +318,7 @@ func (fs *fileStore) Exists(ctx storage.Context, tk storage.TKey) (found bool, e
 
 // Delete removes a value with given key.
 func (fs *fileStore) Delete(ctx storage.Context, tk storage.TKey) error {
+	storage.NoteWrite()
 	if fs == nil {
 		return fmt.Errorf("bad fileStore specified for Delete on %s", ctx)
 	}
