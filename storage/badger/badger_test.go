@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	badgerstore "github.com/janelia-flyem/dvid/storage/badger"
 
@@ -372,15 +374,13 @@ func BenchmarkVersionedRangePipelined(b *testing.B) {
 // Every kind of Badger write must be recorded in storage.WriteOps.  The
 // freeze-mutations command relies on that count to show that nothing wrote
 // to the stores during a copy.  A write batch is recorded at each put and
-// delete, before its commit, because Badger can commit part of a large batch
-// inside those calls.
+// delete, because Badger can commit part of a large batch inside those calls.
 func TestWritesAreRecorded(t *testing.T) {
 	db := openTempBadgerDB(t)
 	_, ctx, _ := makeVersionedCtx(t, db)
 
 	finished := func() uint64 {
-		_, n, _ := storage.WriteOps()
-		return n
+		return storage.GetWriteStats().Finished
 	}
 	step := func(name string, write func() error) {
 		t.Helper()
@@ -413,7 +413,74 @@ func TestWritesAreRecorded(t *testing.T) {
 	step("DeleteRange", func() error { return db.DeleteRange(ctx, makeBenchTKey(5), makeBenchTKey(6)) })
 	step("DeleteAll", func() error { return db.DeleteAll(ctx) })
 
-	if inFlight, _, _ := storage.WriteOps(); inFlight != 0 {
-		t.Errorf("%d store writes still count as in flight after every write returned", inFlight)
+	if n := storage.GetWriteStats().InFlight; n != 0 {
+		t.Errorf("%d store writes still count as in flight after every write returned", n)
+	}
+}
+
+// A batch operation that stalls inside Badger must count as in flight until
+// it returns, and as finished only then.  The test holds the lock that Badger
+// takes for each operation of a write batch.
+func TestStalledBatchWriteIsInFlight(t *testing.T) {
+	db := openTempBadgerDB(t)
+	_, ctx, _ := makeVersionedCtx(t, db)
+	batch := db.NewBatch(ctx)
+	lock, ok := batch.(sync.Locker)
+	if !ok {
+		t.Fatalf("batch of type %T does not expose the lock of its write batch", batch)
+	}
+
+	for _, op := range []struct {
+		name string
+		run  func()
+	}{
+		{"put", func() { batch.Put(makeBenchTKey(1), []byte("value")) }},
+		{"delete", func() { batch.Delete(makeBenchTKey(2)) }},
+		{"commit", func() {
+			if err := batch.Commit(); err != nil {
+				t.Errorf("commit: %v", err)
+			}
+		}},
+	} {
+		before := storage.GetWriteStats()
+		lock.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			op.run()
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for storage.GetWriteStats().InFlight != before.InFlight+1 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if s := storage.GetWriteStats(); s.InFlight != before.InFlight+1 || s.Finished != before.Finished {
+			t.Errorf("stalled %s: in flight %d -> %d, finished %d -> %d; expected one more in flight and none finished",
+				op.name, before.InFlight, s.InFlight, before.Finished, s.Finished)
+		}
+		lock.Unlock()
+		<-done
+		if s := storage.GetWriteStats(); s.InFlight != before.InFlight || s.Finished <= before.Finished {
+			t.Errorf("%s returned: in flight %d -> %d, finished %d -> %d",
+				op.name, before.InFlight, s.InFlight, before.Finished, s.Finished)
+		}
+	}
+}
+
+// DVID recovers a panic in an HTTP handler and in a sync goroutine and goes
+// on.  A write that panicked must not stay in flight, or no later freeze
+// would ever report that the server has drained.
+func TestPanickedWriteIsNotInFlight(t *testing.T) {
+	before := storage.GetWriteStats()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Errorf("expected a write to a store that is not open to panic")
+			}
+		}()
+		var notOpen badgerstore.BadgerDB
+		notOpen.RawPut(storage.Key("key"), []byte("value"))
+	}()
+	if s := storage.GetWriteStats(); s.InFlight != before.InFlight {
+		t.Errorf("a write that panicked still counts as in flight: %d -> %d", before.InFlight, s.InFlight)
 	}
 }

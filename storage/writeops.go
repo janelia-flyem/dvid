@@ -1,55 +1,57 @@
 package storage
 
 import (
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
-// A record of the write operations that DVID sends to its stores and logs:
-// how many are in flight, how many have finished, and when the latest one
-// finished.  Every backend write call and every append to a mutation log is
-// recorded, so the three values show whether anything in DVID is still
-// writing, whichever goroutine does it.  The server's freeze-mutations
-// command reports them.
-var (
-	writesInFlight atomic.Int64
-	writeOps       atomic.Uint64
-	lastWriteNano  atomic.Int64
-)
+// WriteStats is a record of the write operations that DVID sends to its
+// stores and logs.  Every backend write call and every append to a mutation
+// log is recorded, so it shows whether anything in DVID is still writing,
+// whichever goroutine does it.  The server's freeze-mutations command
+// reports it.
+type WriteStats struct {
+	InFlight int64     // operations that have begun and not returned
+	Finished uint64    // operations that have returned since the server started
+	Last     time.Time // when the latest one returned; zero if there has been none
+	At       time.Time // when this record was read
+}
+
+// writes is guarded by a mutex, so that its values always belong together.
+// No store operation runs while the mutex is held.
+var writes struct {
+	sync.Mutex
+	inFlight int64
+	finished uint64
+	last     time.Time
+}
 
 // BeginWrite records that DVID is about to change a store or a log.  The
-// caller must call EndWrite when the operation has returned, also on error.
+// caller must defer EndWrite right after it, so that the operation is also
+// ended on an error and on a panic that a caller recovers.
 func BeginWrite() {
-	writesInFlight.Add(1)
+	writes.Lock()
+	writes.inFlight++
+	writes.Unlock()
 }
 
 // EndWrite records that a write operation begun with BeginWrite has returned.
-// It counts the operation as finished before it stops counting it as in
-// flight, so that a reader of both values never misses it.
 func EndWrite() {
-	writeOps.Add(1)
-	lastWriteNano.Store(time.Now().UnixNano())
-	writesInFlight.Add(-1)
+	writes.Lock()
+	writes.inFlight--
+	writes.finished++
+	writes.last = time.Now()
+	writes.Unlock()
 }
 
-// NoteWrite records a write that returns at once and that the store may
-// apply later, like a put into a write batch.  The flush of the batch is
-// recorded with BeginWrite and EndWrite.
-func NoteWrite() {
-	writeOps.Add(1)
-	lastWriteNano.Store(time.Now().UnixNano())
-}
-
-// WriteOps returns the number of write operations in flight, the number
-// that have finished since the server started, and the time at which the
-// latest one finished.  The time is zero if there has been no write.  It
-// reads the number in flight first: an operation that it does not see in
-// flight has either finished, and is in the count, or begins later.
-func WriteOps() (inFlight int64, finished uint64, last time.Time) {
-	inFlight = writesInFlight.Load()
-	finished = writeOps.Load()
-	if nano := lastWriteNano.Load(); nano != 0 {
-		last = time.Unix(0, nano)
+// GetWriteStats returns the record of write operations at one moment.
+func GetWriteStats() WriteStats {
+	writes.Lock()
+	defer writes.Unlock()
+	return WriteStats{
+		InFlight: writes.inFlight,
+		Finished: writes.finished,
+		Last:     writes.last,
+		At:       time.Now(),
 	}
-	return inFlight, finished, last
 }

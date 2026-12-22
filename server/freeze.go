@@ -63,7 +63,8 @@ func GetFreezeStatus() FreezeStatus {
 	var s FreezeStatus
 	s.Frozen = mutationsFrozen.Load()
 	s.ActiveMutations = activeMutations.Load()
-	s.WritesInFlight, s.WriteOps, s.LastWrite = storage.WriteOps()
+	writes := storage.GetWriteStats()
+	s.WritesInFlight, s.WriteOps, s.LastWrite = writes.InFlight, writes.Finished, writes.Last
 	if !s.Frozen {
 		return s
 	}
@@ -71,7 +72,7 @@ func GetFreezeStatus() FreezeStatus {
 	if s.LastWrite.After(since) {
 		since = s.LastWrite
 	}
-	s.Quiet = time.Since(since)
+	s.Quiet = writes.At.Sub(since)
 	s.Drained = s.ActiveMutations == 0 && s.WritesInFlight == 0 && s.Quiet >= FreezeQuietPeriod
 	return s
 }

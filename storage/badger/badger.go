@@ -1183,6 +1183,41 @@ func (db *BadgerDB) RawRangeQuery(kStart, kEnd storage.Key, keysOnly bool, out c
 	return err
 }
 
+// ---- Recorded writes ------
+//
+// Every write to Badger goes through one of these functions, which record it
+// for the freeze-mutations command (see storage.WriteStats).
+
+// update runs one read-write transaction.
+func (db *BadgerDB) update(fn func(txn *badger.Txn) error) error {
+	storage.BeginWrite()
+	defer storage.EndWrite()
+	return db.bdp.Update(fn)
+}
+
+// batchSet puts a key-value pair into a write batch.  It is recorded as a
+// write, as batchDelete is, because Badger commits what a batch holds as
+// soon as the batch is too large for one transaction, before any flush.
+func batchSet(wb *badger.WriteBatch, k, v []byte) error {
+	storage.BeginWrite()
+	defer storage.EndWrite()
+	return wb.Set(k, v)
+}
+
+// batchDelete puts the deletion of a key into a write batch.
+func batchDelete(wb *badger.WriteBatch, k []byte) error {
+	storage.BeginWrite()
+	defer storage.EndWrite()
+	return wb.Delete(k)
+}
+
+// batchFlush commits what a write batch still holds and waits for it.
+func batchFlush(wb *badger.WriteBatch) error {
+	storage.BeginWrite()
+	defer storage.EndWrite()
+	return wb.Flush()
+}
+
 // ---- KeyValueSetter interface ------
 
 // Put writes a value with given key.
@@ -1202,8 +1237,7 @@ func (db *BadgerDB) Put(ctx storage.Context, tk storage.TKey, v []byte) error {
 			return fmt.Errorf("Non-versioned context that says it's versioned received in Put(): %v", ctx)
 		}
 		tombstoneKey := vctx.TombstoneKey(tk)
-		storage.BeginWrite()
-		err = db.bdp.Update(func(txn *badger.Txn) error {
+		err = db.update(func(txn *badger.Txn) error {
 			if err := txn.Set(key, v); err != nil {
 				return err
 			}
@@ -1212,13 +1246,10 @@ func (db *BadgerDB) Put(ctx storage.Context, tk storage.TKey, v []byte) error {
 			}
 			return nil
 		})
-		storage.EndWrite()
 	} else {
-		storage.BeginWrite()
-		err = db.bdp.Update(func(txn *badger.Txn) error {
+		err = db.update(func(txn *badger.Txn) error {
 			return txn.Set(key, v)
 		})
-		storage.EndWrite()
 	}
 	storage.StoreKeyBytesWritten <- len(key)
 	storage.StoreValueBytesWritten <- len(v)
@@ -1231,11 +1262,9 @@ func (db *BadgerDB) RawPut(k storage.Key, v []byte) error {
 	if db == nil {
 		return fmt.Errorf("Can't call RawPut on nil BadgerDB")
 	}
-	storage.BeginWrite()
-	err := db.bdp.Update(func(txn *badger.Txn) error {
+	err := db.update(func(txn *badger.Txn) error {
 		return txn.Set(k, v)
 	})
-	storage.EndWrite()
 	if err != nil {
 		return err
 	}
@@ -1261,8 +1290,7 @@ func (db *BadgerDB) Delete(ctx storage.Context, tk storage.TKey) error {
 			return fmt.Errorf("Non-versioned context that says it's versioned received in Put(): %v", ctx)
 		}
 		tombstoneKey := vctx.TombstoneKey(tk)
-		storage.BeginWrite()
-		err = db.bdp.Update(func(txn *badger.Txn) error {
+		err = db.update(func(txn *badger.Txn) error {
 			if err := txn.Delete(key); err != nil {
 				return err
 			}
@@ -1271,13 +1299,10 @@ func (db *BadgerDB) Delete(ctx storage.Context, tk storage.TKey) error {
 			}
 			return nil
 		})
-		storage.EndWrite()
 	} else {
-		storage.BeginWrite()
-		err = db.bdp.Update(func(txn *badger.Txn) error {
+		err = db.update(func(txn *badger.Txn) error {
 			return txn.Delete(key)
 		})
-		storage.EndWrite()
 	}
 	return err
 }
@@ -1288,9 +1313,7 @@ func (db *BadgerDB) RawDelete(k storage.Key) error {
 	if db == nil {
 		return fmt.Errorf("Can't call RawDelete on nil BadgerDB")
 	}
-	storage.BeginWrite()
-	defer storage.EndWrite()
-	return db.bdp.Update(func(txn *badger.Txn) error {
+	return db.update(func(txn *badger.Txn) error {
 		return txn.Delete(k)
 	})
 }
@@ -1427,14 +1450,9 @@ func (db *BadgerDB) DeleteAll(ctx storage.Context) error {
 			if bytes.Compare(k, maxKey) > 0 {
 				break
 			}
-			// A write batch can commit what it holds before the flush.
-			storage.NoteWrite()
-			wb.Delete(k)
+			batchDelete(wb, k)
 			if (numKV+1)%BATCH_SIZE == 0 {
-				storage.BeginWrite()
-				err := wb.Flush()
-				storage.EndWrite()
-				if err != nil {
+				if err := batchFlush(wb); err != nil {
 					dvid.Criticalf("Error on flush of DeleteAll at key-value pair %d: %v\n", numKV, err)
 					return fmt.Errorf("Error on flush of DeleteAll at key-value pair %d: %v", numKV, err)
 				}
@@ -1444,10 +1462,7 @@ func (db *BadgerDB) DeleteAll(ctx storage.Context) error {
 			numKV++
 		}
 		if numKV%BATCH_SIZE != 0 {
-			storage.BeginWrite()
-			err := wb.Flush()
-			storage.EndWrite()
-			if err != nil {
+			if err := batchFlush(wb); err != nil {
 				dvid.Criticalf("Error on last flush of DeleteAll: %v\n", err)
 				return fmt.Errorf("Error on last flush of DeleteAll: %v", err)
 			}
@@ -1498,16 +1513,13 @@ func (batch *goBatch) Delete(tk storage.TKey) {
 		return
 	}
 
-	// Badger commits part of a large write batch inside Set and Delete,
-	// before the flush, so each batch operation is recorded as a write.
-	storage.NoteWrite()
 	key := batch.ctx.ConstructKey(tk)
 	if batch.vctx != nil {
 		tombstone := batch.vctx.TombstoneKey(tk) // This will now have current version
-		batch.WriteBatch.Set(tombstone, dvid.EmptyValue())
+		batchSet(batch.WriteBatch, tombstone, dvid.EmptyValue())
 	}
 	// fmt.Printf("Batch delete of key %v\n", key)
-	if err := batch.WriteBatch.Delete(key); err != nil {
+	if err := batchDelete(batch.WriteBatch, key); err != nil {
 		dvid.Criticalf("unable to delete key %v: %v\n", key, err)
 	}
 }
@@ -1518,16 +1530,14 @@ func (batch *goBatch) Put(tk storage.TKey, v []byte) {
 		return
 	}
 
-	// See the note in Delete: a batch operation can commit before the flush.
-	storage.NoteWrite()
 	key := batch.ctx.ConstructKey(tk)
 	if batch.vctx != nil {
 		tombstone := batch.vctx.TombstoneKey(tk) // This will now have current version
-		batch.WriteBatch.Delete(tombstone)
+		batchDelete(batch.WriteBatch, tombstone)
 	}
 	storage.StoreKeyBytesWritten <- len(key)
 	storage.StoreValueBytesWritten <- len(v)
-	if err := batch.WriteBatch.Set(key, v); err != nil {
+	if err := batchSet(batch.WriteBatch, key, v); err != nil {
 		dvid.Criticalf("unable to write key-value with key %v, value %d bytes: %v\n", key, len(v), err)
 	}
 }
@@ -1537,10 +1547,7 @@ func (batch *goBatch) Commit() error {
 		return fmt.Errorf("Received nil batch in batch.Commit()\n")
 	}
 	// fmt.Printf("WriteBatch is being flushed in commit...\n")
-	storage.BeginWrite()
-	err := batch.WriteBatch.Flush()
-	storage.EndWrite()
-	if err != nil {
+	if err := batchFlush(batch.WriteBatch); err != nil {
 		return err
 	}
 	batch.WriteBatch.Cancel()
@@ -1581,11 +1588,9 @@ func (db *BadgerDB) PutBlob(v []byte) (ref string, err error) {
 	contentHash := h.Sum(nil)
 	key := storage.ConstructBlobKey(contentHash)
 
-	storage.BeginWrite()
-	err = db.bdp.Update(func(txn *badger.Txn) error {
+	err = db.update(func(txn *badger.Txn) error {
 		return txn.Set(key, v)
 	})
-	storage.EndWrite()
 	if err != nil {
 		return "", err
 	}
